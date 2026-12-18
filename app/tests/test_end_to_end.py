@@ -365,3 +365,138 @@ def test_resume_after_expiry_mints_a_fresh_token_rather_than_reusing_a_dead_one(
     # The freshly-minted resume URL must work even though the original TTL already elapsed.
     fetch_resp = flask_client.get(_path_from_public_url(stream['url']))
     assert fetch_resp.status_code == 200
+
+
+# ── Plex "Now Playing" timeline reporting ───────────────────────────────────
+
+def _timeline_requests(requests_mock):
+    return [
+        r for r in requests_mock.request_history
+        if r.path == '/:/timeline'
+    ]
+
+
+def _start_playing(flask_client, requests_mock):
+    """Play the artist, then have "Alexa" report that playback started."""
+    _stub_plex_artist_and_tracks(requests_mock)
+    requests_mock.get(_plex_url('/:/timeline'), status_code=200)
+    play_resp = flask_client.post('/skill', json=play_music_envelope(artist='Creed'))
+    stream = _extract_play_directive(play_resp.get_json())
+    started = flask_client.post(
+        '/skill', json=audio_player_envelope('AudioPlayer.PlaybackStarted', token=stream['token']),
+    )
+    assert started.status_code == 200
+    return stream, skill_queue.get_current_track(USER_ID)
+
+
+def test_playback_started_reports_the_echo_as_playing_in_plex(flask_client, requests_mock, plex_token):
+    from alexa_envelopes import DEVICE_ID
+    from skill.timeline import client_identity
+
+    _, track = _start_playing(flask_client, requests_mock)
+
+    reports = _timeline_requests(requests_mock)
+    assert len(reports) == 1
+    report = reports[0]
+    assert report.qs['state'] == ['playing']
+    assert report.qs['ratingkey'] == [track['rating_key']]
+    assert report.qs['time'] == ['0']
+    assert report.qs['duration'] == ['210000']
+    assert report.headers['X-Plex-Client-Identifier'] == client_identity(DEVICE_ID)[0]
+    assert report.headers['X-Plex-Token'] == plex_token
+    # The raw Alexa device and user IDs stay inside the container.
+    for r in requests_mock.request_history:
+        assert DEVICE_ID not in r.url and DEVICE_ID not in json.dumps(dict(r.headers))
+        assert USER_ID not in r.url
+
+
+def test_pause_resume_finish_lifecycle_reaches_plex_in_order(flask_client, requests_mock):
+    stream, track = _start_playing(flask_client, requests_mock)
+    token = stream['token']
+
+    # Heartbeat while playing keeps the Plex session alive.
+    from skill.timeline import reporter
+    reporter.tick()
+
+    flask_client.post('/skill', json=audio_player_envelope('AudioPlayer.PlaybackStopped', token=token, offset_ms=42_000))
+    flask_client.post('/skill', json=audio_player_envelope('AudioPlayer.PlaybackStarted', token=token, offset_ms=42_000))
+    flask_client.post('/skill', json=audio_player_envelope('AudioPlayer.PlaybackFinished', token=token, offset_ms=209_000))
+
+    states = [(r.qs['state'][0], r.qs['time'][0]) for r in _timeline_requests(requests_mock)]
+    assert states[0] == ('playing', '0')
+    assert states[1][0] == 'playing'  # heartbeat
+    assert states[2:] == [('paused', '42000'), ('playing', '42000'), ('stopped', '210000')]
+    assert reporter.sessions() == {}
+
+
+def test_next_track_starting_stops_the_previous_one_in_plex(flask_client, requests_mock):
+    stream, first = _start_playing(flask_client, requests_mock)
+    nearly = flask_client.post(
+        '/skill', json=audio_player_envelope('AudioPlayer.PlaybackNearlyFinished', token=stream['token']),
+    )
+    next_stream = _extract_play_directive(nearly.get_json())
+    flask_client.post('/skill', json=audio_player_envelope('AudioPlayer.PlaybackFinished', token=stream['token']))
+    flask_client.post('/skill', json=audio_player_envelope('AudioPlayer.PlaybackStarted', token=next_stream['token']))
+
+    second = skill_queue.get_current_track(USER_ID)
+    assert second['rating_key'] != first['rating_key']
+    reports = [(r.qs['ratingkey'][0], r.qs['state'][0]) for r in _timeline_requests(requests_mock)]
+    assert reports == [
+        (first['rating_key'], 'playing'),
+        (first['rating_key'], 'stopped'),
+        (second['rating_key'], 'playing'),
+    ]
+
+
+def test_cancel_stops_the_plex_session(flask_client, requests_mock):
+    from alexa_envelopes import intent_envelope
+    _start_playing(flask_client, requests_mock)
+
+    resp = flask_client.post('/skill', json=intent_envelope('AMAZON.CancelIntent'))
+    assert resp.status_code == 200
+    assert [r.qs['state'][0] for r in _timeline_requests(requests_mock)] == ['playing', 'stopped']
+
+
+def test_playback_failed_stops_the_plex_session(flask_client, requests_mock):
+    stream, track = _start_playing(flask_client, requests_mock)
+    envelope = audio_player_envelope('AudioPlayer.PlaybackFailed', token=stream['token'])
+    envelope['request']['error'] = {'type': 'MEDIA_ERROR_UNKNOWN', 'message': 'boom'}
+    envelope['request']['currentPlaybackState'] = {
+        'token': stream['token'], 'offsetInMilliseconds': 1234, 'playerActivity': 'PLAYING',
+    }
+    flask_client.post('/skill', json=envelope)
+
+    reports = [(r.qs['state'][0], r.qs['time'][0]) for r in _timeline_requests(requests_mock)]
+    assert reports == [('playing', '0'), ('stopped', '1234')]
+
+
+def test_events_with_unknown_tokens_are_not_reported(flask_client, requests_mock):
+    _stub_plex_artist_and_tracks(requests_mock)
+    requests_mock.get(_plex_url('/:/timeline'), status_code=200)
+    flask_client.post('/skill', json=play_music_envelope(artist='Creed'))
+
+    for token in ('irrelevant', 'plex-track-0-999999', 'plex-track-notanumber-201', 'plex-track-7-201'):
+        resp = flask_client.post('/skill', json=audio_player_envelope('AudioPlayer.PlaybackStarted', token=token))
+        assert resp.status_code == 200
+    assert _timeline_requests(requests_mock) == []
+
+
+def test_plex_timeline_failure_does_not_break_the_skill_response(flask_client, requests_mock):
+    _stub_plex_artist_and_tracks(requests_mock)
+    requests_mock.get(_plex_url('/:/timeline'), status_code=500)
+    play_resp = flask_client.post('/skill', json=play_music_envelope(artist='Creed'))
+    token = _extract_play_directive(play_resp.get_json())['token']
+
+    for event in ('PlaybackStarted', 'PlaybackStopped', 'PlaybackFinished'):
+        resp = flask_client.post('/skill', json=audio_player_envelope(f'AudioPlayer.{event}', token=token))
+        assert resp.status_code == 200
+        assert 'Sorry' not in json.dumps(resp.get_json())
+    # Finished still advanced the queue.
+    assert skill_queue.get_queue_index(USER_ID) == 1
+
+
+def test_reporting_can_be_turned_off(flask_client, requests_mock, monkeypatch):
+    from skill.timeline import reporter
+    monkeypatch.setattr(reporter, 'enabled', False)
+    _start_playing(flask_client, requests_mock)
+    assert _timeline_requests(requests_mock) == []

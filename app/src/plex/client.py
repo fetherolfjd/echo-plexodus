@@ -81,6 +81,47 @@ def _get(path, **kwargs):
 
 
 
+TIMELINE_TIMEOUT_SECONDS = 3
+
+
+def report_timeline(rating_key, state, time_ms, duration_ms, client_id, device_name, version='dev'):
+    """
+    Tell Plex what a player is doing, the same way a real Plex player reports its
+    timeline. This puts the Echo on Plex's "Now Playing" dashboard and lets Plex
+    count the play toward history (it marks a track played once a report puts it
+    past ~90%). `state` is one of 'playing', 'paused', 'stopped'.
+
+    Best-effort: returns True/False rather than raising, so a Plex hiccup never
+    affects playback itself.
+    """
+    url = PLEX_URL.rstrip('/') + '/:/timeline'
+    params = {
+        'ratingKey': rating_key,
+        'key': f'/library/metadata/{rating_key}',
+        'state': state,
+        'time': int(time_ms or 0),
+        'duration': int(duration_ms or 0),
+    }
+    # Identify this Echo as its own player. The token stays on SESSION's headers.
+    headers = {
+        'X-Plex-Client-Identifier': client_id,
+        'X-Plex-Product': 'Echo Plexodus',
+        'X-Plex-Version': version,
+        'X-Plex-Platform': 'Alexa',
+        'X-Plex-Device': 'Amazon Echo',
+        'X-Plex-Device-Name': device_name,
+        'X-Plex-Provides': 'player',
+    }
+    logger.debug(f"Plex timeline {params} client={client_id}")
+    try:
+        resp = SESSION.get(url, params=params, headers=headers, timeout=TIMELINE_TIMEOUT_SECONDS)
+        resp.raise_for_status()
+        return True
+    except Exception as e:
+        logger.warning(f"Plex timeline report failed (state={state} ratingKey={rating_key}): {e}")
+        return False
+
+
 def search_tracks(query):
     """Search for tracks matching the query. Returns list of track dicts."""
     data = _get('/library/search', query=query, type=10, limit=50)

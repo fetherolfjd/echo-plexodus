@@ -56,6 +56,21 @@ except Exception:
 import app as flask_app_module
 from plex import client as plex_client
 from skill import queue as skill_queue
+from skill import timeline as skill_timeline
+
+
+@pytest.fixture(autouse=True)
+def _reset_timeline_reporter(monkeypatch):
+    """
+    The skill's shared reporter starts with no sessions, and never starts its
+    background heartbeat thread in tests (that thread would keep calling Plex after
+    the test, and its requests_mock, are gone). Tests drive tick() directly.
+    """
+    monkeypatch.setattr(skill_timeline.reporter, 'heartbeat', False)
+    monkeypatch.setattr(skill_timeline.reporter, 'enabled', True)
+    skill_timeline.reporter.reset()
+    yield
+    skill_timeline.reporter.reset()
 
 
 @pytest.fixture(autouse=True)

@@ -233,3 +233,50 @@ def test_get_logs_request_and_response_at_debug_without_leaking_token(requests_m
     assert any('Plex response for /library/search' in r.message and 'status=200' in r.message
                for r in debug_records)
     assert all(client.PLEX_TOKEN not in r.message for r in debug_records)
+
+
+# ── Timeline reporting ──────────────────────────────────────────────────────
+
+def _timeline_url():
+    return client.PLEX_URL.rstrip('/') + '/:/timeline'
+
+
+def test_report_timeline_sends_player_state_and_identity(requests_mock):
+    requests_mock.get(_timeline_url(), status_code=200)
+
+    ok = client.report_timeline(
+        rating_key='201', state='playing', time_ms=12345.6, duration_ms=210000,
+        client_id='echo-plexodus-abc', device_name='Alexa (abc123)', version='1.2.3',
+    )
+
+    assert ok is True
+    req = requests_mock.request_history[-1]
+    assert req.qs == {
+        'ratingkey': ['201'],
+        'key': ['/library/metadata/201'],
+        'state': ['playing'],
+        'time': ['12345'],
+        'duration': ['210000'],
+    }
+    assert req.headers['X-Plex-Client-Identifier'] == 'echo-plexodus-abc'
+    assert req.headers['X-Plex-Device-Name'] == 'Alexa (abc123)'
+    assert req.headers['X-Plex-Product'] == 'Echo Plexodus'
+    assert req.headers['X-Plex-Version'] == '1.2.3'
+    assert req.headers['X-Plex-Provides'] == 'player'
+    # Authenticated by header from the shared session, never in the URL.
+    assert req.headers['X-Plex-Token'] == client.PLEX_TOKEN
+    assert client.PLEX_TOKEN not in req.url
+
+
+def test_report_timeline_returns_false_on_http_error(requests_mock, caplog):
+    requests_mock.get(_timeline_url(), status_code=500)
+    with caplog.at_level('WARNING'):
+        ok = client.report_timeline('201', 'playing', 0, 1000, 'cid', 'name')
+    assert ok is False
+    assert any('timeline report failed' in r.message for r in caplog.records)
+
+
+def test_report_timeline_returns_false_when_plex_unreachable(requests_mock):
+    import requests
+    requests_mock.get(_timeline_url(), exc=requests.exceptions.ConnectTimeout)
+    assert client.report_timeline('201', 'stopped', 0, 1000, 'cid', 'name') is False

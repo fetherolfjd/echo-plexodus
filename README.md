@@ -33,6 +33,7 @@ Full details, including bugs found along the way (an unmaintained `oscrypto` dep
 - ⏭️ **Queue controls** — next, pause, resume all work naturally
 - 🖼️ **Echo Show support** — album art and track metadata displayed
 - 👨‍👩‍👧 **Multi-device** — each Echo device maintains its own independent queue
+- 📺 **Plex "Now Playing"** — each Echo shows up as its own player on the Plex dashboard while it plays, and plays count toward your Plex history (recently/most played)
 
 ## Architecture
 
@@ -75,10 +76,11 @@ echo-plexodus/
 │   │   ├── app.py              # Flask application entry point + streaming proxy
 │   │   ├── _version.py         # __version__ — single source of truth (see RELEASING.md)
 │   │   ├── plex/
-│   │   │   └── client.py       # Plex API client (search, streaming, signed URLs)
+│   │   │   └── client.py       # Plex API client (search, streaming, signed URLs, timeline)
 │   │   └── skill/
 │   │       ├── handler.py      # Alexa skill request handlers
-│   │       └── queue.py        # In-memory per-device queue manager
+│   │       ├── queue.py        # In-memory per-device queue manager
+│   │       └── timeline.py     # Reports playback to Plex ("Now Playing", play history)
 │   ├── scripts/
 │   │   └── get_plex_token.py   # Plex PIN-auth flow — mints/rotates secrets/plex_token.txt
 │   └── tests/                  # Unit + integration tests — see Testing below
@@ -242,6 +244,12 @@ The skill logs enough to tell apart the common causes — check `docker logs ech
 - `Plex connection broke mid-stream for ... after N bytes` — Plex itself dropped the connection partway through sending the audio file. Alexa doesn't report this failure back to the skill, so from the skill's side playback just stops; check Plex's own logs/network path next.
 - Nothing at all in the logs around when it stopped — Alexa never requested the enqueued track's URL. Set `LOG_LEVEL=DEBUG` and reproduce: this logs the raw incoming request from Alexa on every call, and every `/stream`/`/thumb` fetch's status and byte count, so you can see directly whether Alexa ever asked for it.
 
+### The Echo doesn't show up under "Now Playing" in Plex
+Each Echo reports itself to Plex as a player named `Alexa (xxxxxx)` (a short hash of its Alexa device ID). Alexa only tells the skill when playback starts, stops or finishes, so while a track plays the skill sends Plex a heartbeat every `PLEX_TIMELINE_INTERVAL_SECONDS` with an estimated position. If it's missing:
+- Check the logs for `Plex timeline report failed` — Plex rejected or didn't answer the report.
+- Make sure `PLEX_REPORT_PLAYBACK` isn't set to `false`.
+- If the entry flickers in and out, lower `PLEX_TIMELINE_INTERVAL_SECONDS`.
+
 ### Container can't reach the internet / Alexa request verification fails
 The skill verifier needs to fetch Amazon's certificate from the internet. If the container can't reach it, add `DISABLE_REQUEST_VERIFY=true` temporarily while debugging network issues, and check the container's own network/DNS setup.
 
@@ -275,6 +283,8 @@ docker run --rm echo-plexodus python -c "import ssl; print(ssl.OPENSSL_VERSION)"
 | `PLEX_TOKEN` | Yes | Plex authentication token, or a path to a file containing it |
 | `SECRET_KEY` | Recommended | Key used to sign stream/thumb URLs. If unset, a random one is generated per process and all links break on restart |
 | `STREAM_TOKEN_TTL_SECONDS` | No | How long a signed stream/thumb link stays valid after being minted (default: `21600`, i.e. 6 hours). Links are re-signed on every directive, so this is headroom for the fetch, not the whole playback session |
+| `PLEX_REPORT_PLAYBACK` | No | Report playback to Plex so each Echo appears under "Now Playing" and plays count toward Plex history (default: `true`). Set to `false` to turn it off |
+| `PLEX_TIMELINE_INTERVAL_SECONDS` | No | How often a playing Echo's position is re-reported to Plex to keep its "Now Playing" entry alive (default: `10`) |
 | `PORT` | No | Port for Flask to listen on (default: `5001`) |
 | `TZ` | No | Container timezone (default: `UTC`) other e.g America/Chicago |
 | `ENABLE_STATUS_PAGE` | No | Set to `true` to enable the `/status` diagnostic page (disabled by default) |
@@ -287,6 +297,7 @@ docker run --rm echo-plexodus python -c "import ssl; print(ssl.OPENSSL_VERSION)"
 - Queue state is in-memory — restarting the container clears all queues
 - Decade search caps at 30 albums to avoid response timeouts
 - Multi-device playback works but requires a single gunicorn worker (`--workers 1`) for shared queue state
+- The playback position Plex shows is estimated between Alexa's start/stop events, so it can drift by a few seconds. A paused Echo stays listed as paused until Plex times the session out.
 - Playlists are user specific. If you created a unique user for Alexa, be sure to share the playlist with that user.
 
 ## Testing
@@ -300,8 +311,9 @@ pytest -v
 ```
 
 - `tests/test_queue.py`, `tests/test_client.py` — unit tests for the in-memory queue and the Plex client (signing/expiry, key extraction, search resolution)
+- `tests/test_timeline.py` — the Plex playback reporter: what is reported for each Alexa event, heartbeat position estimates, and closing sessions whose finish event never arrived
 - `tests/test_stream_proxy.py` — the `/stream` and `/thumb` routes in isolation (token validation, Range passthrough, upstream-failure handling)
-- `tests/test_end_to_end.py` — full play → fetch → resume workflows through the real Flask app and skill handlers
+- `tests/test_end_to_end.py` — full play → fetch → resume workflows through the real Flask app and skill handlers, including the timeline reports Plex receives for each AudioPlayer event
 - `tests/test_get_plex_token.py` — the PIN-auth script's logic (client identifier persistence, PIN request/poll, `main()`), against a mocked plex.tv. The actual login step is manual by nature and isn't (and can't be) covered here
 
 One caveat surfaced while writing these: `ask-sdk-webservice-support`'s certificate verifier depends on `certvalidator` → `oscrypto`, and `oscrypto` (unmaintained since ~2020) fails to parse OpenSSL version strings with a two-digit patch number — i.e. it breaks on most current Linux OpenSSL 3.0.x builds, `LibraryNotFoundError` on import, before `DISABLE_REQUEST_VERIFY` is ever checked. The test suite works around this (see `tests/conftest.py`) since tests never exercise real signature verification anyway, but it's worth checking whether your actual deployment host/base image hits it too — it would show up as the container failing to start at all, not a per-request verification failure.

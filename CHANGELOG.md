@@ -11,6 +11,19 @@ verbatim (see [RELEASING.md](RELEASING.md)). The dated entries under
 
 ## [Unreleased]
 
+### Added
+
+- Each Echo now shows up as a player on Plex's "Now Playing" dashboard while it
+  plays, and plays count toward Plex history (so "recently played" and "most
+  played" include music played through Alexa). The skill reports playing,
+  paused and stopped to Plex's `/:/timeline` endpoint from Alexa's
+  AudioPlayer events, plus a background heartbeat while a track plays, since
+  Alexa sends no events between start and finish. Each Echo is identified by a
+  hash of its Alexa device ID; the raw ID never leaves the container. Audio is
+  still fetched directly, with no transcoding. Turn it off with
+  `PLEX_REPORT_PLAYBACK=false`; tune the heartbeat with
+  `PLEX_TIMELINE_INTERVAL_SECONDS` (default 10).
+
 ## [1.2.2] - 2026-10-19
 
 ### Fixed

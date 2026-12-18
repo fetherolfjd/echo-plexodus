@@ -19,6 +19,7 @@ from skill.queue import (
     advance_queue, clear_queue, get_queue_length, get_queue_index,
     get_track_at_index, set_offset, get_offset,
 )
+from skill.timeline import reporter
 
 logger = logging.getLogger(__name__)
 sb = SkillBuilder()
@@ -36,6 +37,32 @@ def _ssml_escape(text):
 def _user_id(handler_input):
     return handler_input.request_envelope.session.user.user_id if handler_input.request_envelope.session else \
         handler_input.request_envelope.context.system.user.user_id
+
+
+def _device_id(handler_input):
+    """The Echo the request came from; falls back to the user ID if absent."""
+    try:
+        device_id = handler_input.request_envelope.context.system.device.device_id
+    except AttributeError:
+        device_id = None
+    return device_id or _user_id(handler_input)
+
+
+def _track_for_token(user_id, token):
+    """
+    The queued track an AudioPlayer token (plex-track-{index}-{ratingKey}) refers
+    to, or None if the token isn't ours or no longer matches the queue.
+    """
+    if not token or not token.startswith(TOKEN_PREFIX):
+        return None
+    try:
+        index_str, rating_key = token[len(TOKEN_PREFIX):].split('-', 1)
+        track = get_track_at_index(user_id, int(index_str))
+    except ValueError:
+        return None
+    if track and str(track.get('rating_key')) == rating_key:
+        return track
+    return None
 
 
 def _build_play_directive(track, behavior=PlayBehavior.REPLACE_ALL, previous_token=None, index=0, offset_ms=0):
@@ -494,6 +521,10 @@ class PlaybackFinishedHandler(AbstractRequestHandler):
         token = getattr(handler_input.request_envelope.request, 'token', None)
         logger.info(f"AudioPlayer.PlaybackFinished: token={token!r}")
         user_id = _user_id(handler_input)
+        track = _track_for_token(user_id, token)
+        if track:
+            offset_ms = getattr(handler_input.request_envelope.request, 'offset_in_milliseconds', 0) or 0
+            reporter.stopped(_device_id(handler_input), track, track.get('duration') or offset_ms)
         advance_queue(user_id)
         return handler_input.response_builder.response
 
@@ -506,6 +537,9 @@ class PlaybackStartedHandler(AbstractRequestHandler):
         token = getattr(handler_input.request_envelope.request, 'token', None)
         offset_ms = getattr(handler_input.request_envelope.request, 'offset_in_milliseconds', None)
         logger.info(f"AudioPlayer.PlaybackStarted: token={token!r} offset_ms={offset_ms}")
+        track = _track_for_token(_user_id(handler_input), token)
+        if track:
+            reporter.playing(_device_id(handler_input), track, offset_ms or 0)
         return handler_input.response_builder.response
 
 
@@ -519,6 +553,9 @@ class PlaybackStoppedHandler(AbstractRequestHandler):
         offset_ms = getattr(handler_input.request_envelope.request, 'offset_in_milliseconds', 0) or 0
         logger.info(f"AudioPlayer.PlaybackStopped: token={token!r} offset_ms={offset_ms}")
         set_offset(user_id, offset_ms)
+        track = _track_for_token(user_id, token)
+        if track:
+            reporter.paused(_device_id(handler_input), track, offset_ms)
         return handler_input.response_builder.response
 
 
@@ -527,8 +564,14 @@ class PlaybackFailedHandler(AbstractRequestHandler):
         return is_request_type("AudioPlayer.PlaybackFailed")(handler_input)
 
     def handle(self, handler_input):
-        logger.error(f"AudioPlayer.PlaybackFailed: {handler_input.request_envelope.request}")
+        request = handler_input.request_envelope.request
+        logger.error(f"AudioPlayer.PlaybackFailed: {request}")
         user_id = _user_id(handler_input)
+        track = _track_for_token(user_id, getattr(request, 'token', None))
+        if track:
+            playback_state = getattr(request, 'current_playback_state', None)
+            offset_ms = getattr(playback_state, 'offset_in_milliseconds', 0) or 0
+            reporter.stopped(_device_id(handler_input), track, offset_ms)
         advance_queue(user_id)
         return handler_input.response_builder.response
 
@@ -601,6 +644,7 @@ class CancelIntentHandler(AbstractRequestHandler):
     def handle(self, handler_input):
         user_id = _user_id(handler_input)
         clear_queue(user_id)
+        reporter.stop_device(_device_id(handler_input))
         return (
             handler_input.response_builder
             .add_directive(StopDirective())
